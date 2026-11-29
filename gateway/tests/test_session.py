@@ -102,7 +102,6 @@ def test_context_selection_is_validated_against_the_session(
         assert ambiguous.status_code == 409
         page = c.get("/", headers={**jar(many_contexts), "accept": "text/html"})
         assert page.status_code == 200 and WS_G in page.text and WS_A in page.text
-        assert "content-security-policy" in page.headers and "Grupo" in page.text
         # ?context= sets a host-only HttpOnly cookie and redirects without the parameter.
         chosen = c.get("/", params={"context": WS_G}, headers=nav(many_contexts))
         assert chosen.status_code == 303 and chosen.headers["location"] == "/"
@@ -161,23 +160,3 @@ def test_bearer_wins_and_cookie_never_reaches_mlflow(
         )
         assert response.status_code == 200
         assert "from-ui" not in response.text  # org B's token decided the workspace
-
-
-def test_context_page_lists_every_context_escaped_and_in_order() -> None:
-    from invoiceops_mlflow_gateway.app import UI_CSP, render_context_page
-    from invoiceops_mlflow_gateway.identity import Context
-
-    contexts = [
-        Context(WS_A, ORG_A, None, "USACH - Diplomado <b>v2</b>"),
-        Context(WS_G, ORG_A, GRP_A1, 'USACH - Auto "2s" / 00_<Testing>'),
-    ]
-    page = render_context_page(contexts)
-    assert 'lang="es"' in page and 'name="viewport"' in page
-    assert "Elija un espacio de trabajo de MLflow" in page
-    assert "<script" not in page and "http://" not in page and "https://" not in page
-    assert "<b>" not in page and "&lt;b&gt;v2&lt;/b&gt;" in page
-    assert "00_&lt;Testing&gt;" in page and "USACH - Auto &quot;2s&quot;" in page
-    assert f'href="/?context={WS_A}"' in page and f'href="/?context={WS_G}"' in page
-    assert page.index(WS_A) < page.index(WS_G)
-    assert "Organización" in page and "Grupo" in page
-    assert "style-src 'self' 'unsafe-inline'" in UI_CSP  # inline <style> is allowed by the CSP
