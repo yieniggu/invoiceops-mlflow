@@ -14,7 +14,7 @@ import secrets
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from typing import Any
@@ -138,6 +138,63 @@ SESSION_COOKIE_DUPLICATE = object()
 # Query parameters the gateway inspects; a repeated one is parsed differently by MLflow.
 INSPECTED_PARAMS = ("path", "context")
 _BEARER = re.compile(r"^Bearer ([^\s]{1,512})$", re.IGNORECASE)
+
+
+CONTEXT_PAGE_CSS = """
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#14181f;--muted:#566070;\
+--line:#d5dae2;--accent:#1d4ed8;--tag-bg:#e8eefc;--tag-fg:#1a3fa8}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181c24;--fg:#eef1f6;\
+--muted:#a3adbd;--line:#2c3340;--accent:#8ab4ff;--tag-bg:#22315a;--tag-fg:#c6d8ff}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);\
+font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:34rem;margin:0 auto;padding:3rem 1rem 2rem}
+.brand{font-size:.8rem;font-weight:700;letter-spacing:.16em;color:var(--muted);margin:0 0 1.5rem}
+h1{font-size:1.5rem;line-height:1.25;margin:0 0 .5rem}
+.lead{color:var(--muted);margin:0 0 1.75rem}
+ul{list-style:none;margin:0;padding:0;display:grid;gap:.75rem}
+a.card{display:block;padding:1rem 1.1rem;background:var(--card);border:1px solid var(--line);\
+border-radius:.75rem;color:inherit;text-decoration:none;\
+transition:border-color .15s,box-shadow .15s}
+a.card:hover{border-color:var(--accent);box-shadow:0 2px 10px rgba(0,0,0,.12)}
+a.card:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.tag{display:inline-block;font-size:.72rem;font-weight:700;letter-spacing:.04em;\
+text-transform:uppercase;padding:.1rem .5rem;border-radius:999px;background:var(--tag-bg);\
+color:var(--tag-fg);margin-bottom:.4rem}
+.name{display:block;font-weight:600;overflow-wrap:anywhere}
+.org{display:block;font-size:.875rem;color:var(--muted);overflow-wrap:anywhere}
+@media (prefers-reduced-motion:reduce){a.card{transition:none}}
+"""
+
+
+def render_context_page(contexts: Iterable[Context]) -> str:
+    """The "choose a workspace" page: one self-contained HTML document (inline CSS, no JS)."""
+    items = []
+    for c in contexts:
+        href = f"/?context={quote(c.workspace)}"
+        if c.group_id is None:
+            kind, org, name = "Organización", "", c.label
+        else:
+            kind = "Grupo"
+            org, sep, name = c.label.partition(" / ")
+            if not sep:
+                org, name = "", c.label
+        org_html = f'<span class="org">{html.escape(org)}</span>' if org else ""
+        items.append(
+            f'<li><a class="card" href="{href}"><span class="tag">{kind}</span>'
+            f'<span class="name">{html.escape(name)}</span>{org_html}</a></li>'
+        )
+    return (
+        '<!doctype html><html lang="es"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        "<title>Elija un espacio de trabajo de MLflow</title>"
+        f"<style>{CONTEXT_PAGE_CSS}</style></head><body><main>"
+        '<p class="brand">INVOICEOPS</p>'
+        "<h1>Elija un espacio de trabajo de MLflow</h1>"
+        '<p class="lead">Cada espacio de trabajo es independiente: los experimentos y modelos '
+        "de un espacio no son visibles desde otro.</p>"
+        f"<ul>{''.join(items)}</ul></main></body></html>"
+    )
 
 
 @dataclass(frozen=True)
@@ -724,15 +781,7 @@ class Gateway:
         return response
 
     def context_page(self, principal: Principal, request_id: str, status: int = 200) -> Response:
-        items = "".join(
-            f'<li><a href="/?context={quote(c.workspace)}">{html.escape(c.label)}</a></li>'
-            for c in principal.contexts
-        )
-        page = HTMLResponse(
-            "<!doctype html><title>Choose a context</title><h1>Choose a context</h1>"
-            f"<ul>{items}</ul>",
-            status_code=status,
-        )
+        page = HTMLResponse(render_context_page(principal.contexts), status_code=status)
         page.headers["content-security-policy"] = UI_CSP
         page.headers["x-request-id"] = request_id
         page.headers["cache-control"] = "no-store"
