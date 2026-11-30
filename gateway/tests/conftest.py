@@ -142,13 +142,27 @@ class FakeInvoiceOps:
         }
 
     def add_session(
-        self, cookie: str, contexts: list[tuple[str, str | None]], ttl: int = 30
+        self,
+        cookie: str,
+        contexts: list[tuple[str, str | None]],
+        ttl: int = 30,
+        can_write: bool | None | list[bool | None] = True,
     ) -> None:
+        """``can_write`` is the ``canWrite`` the app answers per context: one value for all of
+        them or one per context; ``None`` omits the field (an app that predates it)."""
+        flags = can_write if isinstance(can_write, list) else [can_write] * len(contexts)
+        assert len(flags) == len(contexts)
         self.sessions[cookie] = {
             "active": True,
             "userId": "user-" + cookie[-4:],
             "contexts": [
-                {"organizationId": o, "groupId": g, "label": f"label {g or o}"} for o, g in contexts
+                {
+                    "organizationId": o,
+                    "groupId": g,
+                    "label": f"label {g or o}",
+                    **({} if w is None else {"canWrite": w}),
+                }
+                for (o, g), w in zip(contexts, flags, strict=True)
             ],
             "cacheTtlSeconds": ttl,
         }

@@ -160,3 +160,63 @@ def test_bearer_wins_and_cookie_never_reaches_mlflow(
         )
         assert response.status_code == 200
         assert "from-ui" not in response.text  # org B's token decided the workspace
+
+
+def _create(c: httpx.Client, headers: dict[str, str], name: str) -> httpx.Response:
+    return c.post(
+        f"{API}/experiments/create", json={"name": name}, headers={**headers, "Origin": ORIGIN}
+    )
+
+
+def test_session_write_follows_the_selected_context(
+    gateway: str, invoiceops: FakeInvoiceOps
+) -> None:
+    cookie = "mls_session_scoped_" + "3" * 30
+    invoiceops.add_session(cookie, [(ORG_A, None), (ORG_A, GRP_A1)], can_write=[True, False])
+    with httpx.Client(base_url=gateway, timeout=30) as c:
+        org = jar(cookie, mlflow_ctx=WS_A)
+        grp = jar(cookie, mlflow_ctx=WS_G)
+        assert _create(c, org, "scoped-org-write").status_code == 200
+        denied = _create(c, grp, "scoped-grp-write")
+        assert denied.status_code == 403, denied.text
+        assert denied.json()["error_code"] == "FORBIDDEN"
+        # Reads still work in the read-only context, and nothing was created there.
+        search = c.get(f"{API}/experiments/search", params={"max_results": 100}, headers=grp)
+        assert search.status_code == 200
+        assert "scoped-grp-write" not in search.text
+
+
+def test_session_without_can_write_fails_closed(gateway: str, invoiceops: FakeInvoiceOps) -> None:
+    cookie = "mls_session_legacy_" + "4" * 30
+    invoiceops.add_session(cookie, [(ORG_A, None)], can_write=None)
+    with httpx.Client(base_url=gateway, timeout=30) as c:
+        assert _create(c, jar(cookie), "legacy-write").status_code == 403
+        read = c.get(f"{API}/experiments/search", params={"max_results": 100}, headers=jar(cookie))
+        assert read.status_code == 200
+
+
+def test_read_only_session_cannot_write_through_any_write_endpoint(
+    gateway: str, invoiceops: FakeInvoiceOps
+) -> None:
+    cookie = "mls_session_reader_" + "5" * 30
+    invoiceops.add_session(cookie, [(ORG_A, None)], can_write=False)
+    with httpx.Client(base_url=gateway, timeout=30) as c:
+        headers = {**jar(cookie), "Origin": ORIGIN}
+        for path, body in (
+            ("experiments/create", {"name": "reader-probe"}),
+            ("runs/create", {"experiment_id": "0"}),
+            ("registered-models/create", {"name": "reader-model"}),
+        ):
+            response = c.post(f"{API}/{path}", json=body, headers=headers)
+            assert response.status_code == 403, (path, response.text)
+
+
+def test_write_in_an_unselected_multi_context_session_asks_for_a_context(
+    gateway: str, invoiceops: FakeInvoiceOps
+) -> None:
+    cookie = "mls_session_pending_" + "6" * 30
+    invoiceops.add_session(cookie, [(ORG_A, None), (ORG_A, GRP_A1)], can_write=[False, False])
+    with httpx.Client(base_url=gateway, timeout=30) as c:
+        response = _create(c, jar(cookie), "pending-write")
+        # The context decides the permission, so it is asked for first (not a premature 403).
+        assert response.status_code == 409

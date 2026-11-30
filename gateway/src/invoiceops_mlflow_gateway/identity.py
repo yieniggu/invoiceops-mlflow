@@ -72,6 +72,9 @@ class Context:
     organization_id: str
     group_id: str | None
     label: str
+    # Whether the user may write in this context (the app's ``canWrite``). Fail closed: a context
+    # the app did not mark ``true`` is read-only.
+    can_write: bool = False
 
 
 @dataclass(frozen=True)
@@ -278,7 +281,15 @@ class Introspector:
                 if workspace is None:
                     continue
                 label = item.get("label") if isinstance(item.get("label"), str) else workspace
-                contexts.append(Context(workspace, org, group, str(label)[:200]))
+                contexts.append(
+                    Context(
+                        workspace,
+                        org,
+                        group,
+                        str(label)[:200],
+                        can_write=item.get("canWrite") is True,
+                    )
+                )
             if not contexts:
                 return None, _clamp(
                     data.get("cacheTtlSeconds"), self._settings.cache_inactive_seconds

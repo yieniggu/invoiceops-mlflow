@@ -57,9 +57,23 @@ Set-Cookie, WWW-Authenticate and CORS headers from MLflow are dropped.
   `mlflow:write` for mutating endpoints. The token carries one organization (or group) context.
 - Browser session: the gateway's own `__Host-mlflow_session` child token, introspected (the app's
   `invoiceops_session` cookie is never read). A request with more than one such cookie is
-  unauthenticated.
+  unauthenticated. The session introspection lists only the contexts the user may read, each with
+  `canWrite`; mutating endpoints are allowed only when the selected context has `canWrite: true`
+  (decided after the context is chosen, so an unselected multi-context session still gets
+  `409 CONTEXT_REQUIRED` first). A missing or non-`true` `canWrite` counts as read-only (fail
+  closed). The app recomputes both on every introspection, so a removed permission takes effect
+  within the answer's cache TTL (at most 30 s).
 - Service read token: see below.
 - A malformed Authorization header never falls back to the cookie.
+
+## Deploy order
+
+Deploy the app first, then the gateway (the introspection contract gained `canWrite`):
+
+- A new gateway on the old app: the old introspection never sends `canWrite`, so every
+  session write gets 403 (fail closed).
+- A new app on the old gateway: the old gateway ignores `canWrite`, so read-only contexts can
+  still write through the browser until the gateway is updated.
 
 ## Workspace mapping
 

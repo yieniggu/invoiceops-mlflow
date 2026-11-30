@@ -508,8 +508,10 @@ class Gateway:
             if identity is None:
                 gate.failed()
                 return None
+            # Session writes are decided per selected context (``Context.can_write``), after the
+            # context is chosen: ``can_write`` here is only the starting value.
             return Principal(
-                "session", identity.user_id, None, True, True, contexts=identity.contexts
+                "session", identity.user_id, None, True, False, contexts=identity.contexts
             )
         return None
 
@@ -871,7 +873,7 @@ class Gateway:
         if decision is None:
             outcome["reason"] = "endpoint_not_allowed"
             return error(403, "FORBIDDEN", "This MLflow endpoint is not available", request_id)
-        if decision.access == "write" and not principal.can_write:
+        if decision.access == "write" and principal.kind != "session" and not principal.can_write:
             outcome["reason"] = "scope_write_missing"
             return error(403, "FORBIDDEN", "Token lacks the mlflow:write scope", request_id)
 
@@ -894,6 +896,11 @@ class Gateway:
                     "CONTEXT_REQUIRED",
                     "Several contexts available: open /_gateway/contexts and choose one",
                     request_id,
+                )
+            if decision.access == "write" and not selected.can_write:
+                outcome["reason"] = "context_write_missing"
+                return error(
+                    403, "FORBIDDEN", "Your permissions do not allow writing here", request_id
                 )
             workspace = selected.workspace
         if workspace is None:
