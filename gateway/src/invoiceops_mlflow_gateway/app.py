@@ -9,12 +9,13 @@ import hmac
 import html
 import json
 import logging
+import os
 import re
 import secrets
 import time
 import uuid
 from collections import Counter, deque
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterable
 from dataclasses import dataclass
 from http.cookies import SimpleCookie
 from typing import Any
@@ -138,6 +139,126 @@ SESSION_COOKIE_DUPLICATE = object()
 # Query parameters the gateway inspects; a repeated one is parsed differently by MLflow.
 INSPECTED_PARAMS = ("path", "context")
 _BEARER = re.compile(r"^Bearer ([^\s]{1,512})$", re.IGNORECASE)
+
+
+CONTEXT_PAGE_CSS = """
+:root{color-scheme:light dark;--bg:#f6f7f9;--card:#fff;--fg:#14181f;--muted:#566070;\
+--line:#d5dae2;--accent:#1d4ed8;--tag-bg:#e8eefc;--tag-fg:#1a3fa8}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1218;--card:#181c24;--fg:#eef1f6;\
+--muted:#a3adbd;--line:#2c3340;--accent:#8ab4ff;--tag-bg:#22315a;--tag-fg:#c6d8ff}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;background:var(--bg);color:var(--fg);\
+font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:48rem;margin:0 auto;padding:3rem 1rem 2rem}
+.brand{font-size:.8rem;font-weight:700;letter-spacing:.16em;color:var(--muted);margin:0 0 1.5rem}
+h1{font-size:1.5rem;line-height:1.25;margin:0 0 .5rem}
+.lead{color:var(--muted);margin:0 0 1.75rem}
+section{border:1px solid var(--line);border-radius:1rem;padding:1.25rem;margin:0 0 1.25rem}
+h2{font-size:1.15rem;line-height:1.3;margin:0 0 1rem;overflow-wrap:anywhere}
+h3{font-size:.8rem;font-weight:700;letter-spacing:.08em;text-transform:uppercase;\
+color:var(--muted);margin:1.25rem 0 .6rem}
+ul{list-style:none;margin:0;padding:0;display:grid;gap:.75rem;\
+grid-template-columns:repeat(auto-fill,minmax(13rem,1fr))}
+a.card{display:block;height:100%;padding:1rem 1.1rem;background:var(--card);\
+border:1px solid var(--line);border-radius:.75rem;color:inherit;text-decoration:none;\
+transition:border-color .15s,box-shadow .15s}
+a.card:hover{border-color:var(--accent);box-shadow:0 2px 10px rgba(0,0,0,.12)}
+a.card:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+.tag{display:inline-block;font-size:.72rem;font-weight:700;letter-spacing:.04em;\
+text-transform:uppercase;padding:.1rem .5rem;border-radius:999px;background:var(--tag-bg);\
+color:var(--tag-fg);margin-bottom:.4rem}
+.name{display:block;font-weight:600;overflow-wrap:anywhere}
+.access{display:block;font-size:.875rem;color:var(--muted)}
+.sr-only{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;\
+clip:rect(0,0,0,0);white-space:nowrap;border:0}
+@media (prefers-reduced-motion:reduce){a.card{transition:none}}
+"""
+
+
+def _context_card(context: Context, tag: str, name: str, org_name: str) -> str:
+    access = "Lectura y escritura" if context.can_write else "Solo lectura"
+    hidden = f'<span class="sr-only">{html.escape(org_name)}: </span>' if org_name else ""
+    return (
+        f'<li><a class="card" href="/?context={quote(context.workspace)}">{hidden}'
+        f'<span class="tag">{tag}</span><span class="name">{html.escape(name)}</span>'
+        f'<span class="access">{access}</span></a></li>'
+    )
+
+
+def _page_shell(title: str, body: str) -> str:
+    return (
+        '<!doctype html><html lang="es"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{title}</title><style>{CONTEXT_PAGE_CSS}</style></head><body><main>"
+        f'<p class="brand">INVOICEOPS</p>{body}</main></body></html>'
+    )
+
+
+def _organization_name_from_groups(labels: list[str]) -> str:
+    """The organization name shared by group labels shaped ``<organization> / <group>``.
+
+    The app sends only ``label``, and an organization name may itself contain `` / ``: with
+    several labels the name is the longest shared prefix that ends right before a separator.
+    """
+    separated = [label for label in labels if " / " in label]
+    if len(separated) < 2:
+        return separated[0].partition(" / ")[0] if separated else ""
+    common = os.path.commonprefix(separated)
+    return common[: common.rfind(" / ")] if " / " in common else ""
+
+
+def render_context_page(contexts: Iterable[Context]) -> str:
+    """The "choose a workspace" page: one self-contained HTML document (inline CSS, no JS).
+
+    Contexts are grouped by organization, in the order the app listed them. An organization
+    the user can only reach through its groups gets a heading but no card of its own.
+    """
+    by_org: dict[str, list[Context]] = {}
+    for c in contexts:
+        by_org.setdefault(c.organization_id, []).append(c)
+    sections = []
+    for members in by_org.values():
+        org_context = next((c for c in members if c.group_id is None), None)
+        groups = [c for c in members if c.group_id is not None]
+        org_name = org_context.label if org_context else ""
+        if not org_name:
+            org_name = _organization_name_from_groups([g.label for g in groups])
+        prefix = f"{org_name} / " if org_name else ""
+        group_cards = [
+            _context_card(g, "Grupo", g.label.removeprefix(prefix), org_name) for g in groups
+        ]
+        parts = [f"<h2>{html.escape(org_name or 'Organización')}</h2>"]
+        if org_context:
+            card = _context_card(
+                org_context, "Organización", "Espacio de la organización", org_name
+            )
+            parts.append(f"<ul>{card}</ul>")
+        if group_cards:
+            parts.append(f"<h3>Grupos</h3><ul>{''.join(group_cards)}</ul>")
+        sections.append(f"<section>{''.join(parts)}</section>")
+    return _page_shell(
+        "Elija un espacio de trabajo de MLflow",
+        "<h1>Elija un espacio de trabajo de MLflow</h1>"
+        '<p class="lead">Cada espacio es independiente: lo que se registra en un grupo no '
+        "aparece en la organización ni en otros grupos, y lo de la organización no aparece "
+        "en sus grupos.</p>"
+        + ("".join(sections) or "<p>No tiene espacios de trabajo disponibles.</p>"),
+    )
+
+
+def render_empty_workspace_page(can_choose: bool) -> str:
+    """What a read-only session sees when its workspace has never been written to."""
+    other = (
+        '<p><a class="card" href="/_gateway/contexts">Elegir otro espacio de trabajo</a></p>'
+        if can_choose
+        else ""
+    )
+    return _page_shell(
+        "Espacio de trabajo sin contenido",
+        "<h1>Este espacio de trabajo aún no tiene contenido</h1>"
+        '<p class="lead">Todavía no se ha registrado ningún elemento aquí. Una persona con '
+        "permiso de escritura debe registrar el primer elemento para que aparezca.</p>" + other,
+    )
 
 
 @dataclass(frozen=True)
@@ -266,9 +387,15 @@ class ProxyResponse(StreamingResponse):
     """
 
     def __init__(self, upstream: httpx.Response, lease: Lease, **kwargs: Any) -> None:
-        super().__init__(upstream.aiter_raw(), **kwargs)
         self._upstream = upstream
         self._lease = lease
+        super().__init__(self._body(), **kwargs)
+
+    async def _body(self) -> AsyncIterator[bytes]:
+        """The slot bounds upstream work, so it is freed once the upstream body is consumed."""
+        async for chunk in self._upstream.aiter_raw():
+            yield chunk
+        self._lease.release()
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         try:
@@ -301,36 +428,91 @@ def is_healthcheck(request: Request) -> bool:
 
 
 class Provisioner:
-    """Creates the MLflow workspace of a context on first authorized use (idempotent)."""
+    """Creates the MLflow workspace of a context on first authorized use (idempotent).
 
-    def __init__(self, settings: Settings, client: httpx.AsyncClient) -> None:
+    A failed attempt is remembered for ``FAILURE_TTL`` seconds, so callers queued behind a
+    hung MLflow fail at once instead of each waiting out its own timeout.
+    """
+
+    FAILURE_TTL = 5.0
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.AsyncClient,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self._settings = settings
         self._client = client
+        self._clock = clock
         self._known: set[str] = set()
+        self._failed: dict[str, tuple[float, type[httpx.HTTPError]]] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._users: dict[str, int] = {}
 
     async def ensure(self, workspace: str, request_id: str) -> None:
         if workspace in self._known:
             return
         lock = self._locks.setdefault(workspace, asyncio.Lock())
-        async with lock:
-            if workspace in self._known:
-                return
-            response = await self._client.post(
-                f"{self._settings.upstream_url}/api/3.0/mlflow/workspaces",
-                json={"name": workspace, "description": "InvoiceOps context workspace"},
-                headers=upstream_auth(self._settings, request_id),
-                timeout=httpx.Timeout(10.0),
-            )
-            # 201 created; MLflow answers "already exists" with RESOURCE_ALREADY_EXISTS
-            # (HTTP 400/409), which an earlier or concurrent provisioning explains.
-            exists = (
-                response.status_code in (400, 409) and "RESOURCE_ALREADY_EXISTS" in response.text
-            )
-            if response.status_code not in (200, 201) and not exists:
-                raise httpx.HTTPError(f"workspace provisioning failed: {response.status_code}")
-            self._known.add(workspace)
-        self._locks.pop(workspace, None)
+        self._users[workspace] = self._users.get(workspace, 0) + 1
+        try:
+            async with lock:
+                if workspace in self._known:
+                    return
+                failure = self._failed.get(workspace)
+                if failure is not None and self._clock() - failure[0] < self.FAILURE_TTL:
+                    raise failure[1]("workspace provisioning failed recently")
+                try:
+                    await self._create(workspace, request_id)
+                except httpx.HTTPError as exc:
+                    now = self._clock()
+                    self._failed = {
+                        name: (at, kind)
+                        for name, (at, kind) in self._failed.items()
+                        if now - at < self.FAILURE_TTL
+                    }
+                    self._failed[workspace] = (
+                        now,
+                        httpx.TimeoutException
+                        if isinstance(exc, httpx.TimeoutException)
+                        else httpx.HTTPError,
+                    )
+                    raise
+                self._known.add(workspace)
+        finally:
+            self._users[workspace] -= 1
+            if not self._users[workspace]:
+                del self._users[workspace]
+                del self._locks[workspace]
+
+    async def _create(self, workspace: str, request_id: str) -> None:
+        response = await self._client.post(
+            f"{self._settings.upstream_url}/api/3.0/mlflow/workspaces",
+            json={"name": workspace, "description": "InvoiceOps context workspace"},
+            headers=upstream_auth(self._settings, request_id),
+            timeout=httpx.Timeout(10.0),
+        )
+        # 201 created; MLflow answers "already exists" with RESOURCE_ALREADY_EXISTS
+        # (HTTP 400/409), which an earlier or concurrent provisioning explains.
+        exists = response.status_code in (400, 409) and "RESOURCE_ALREADY_EXISTS" in response.text
+        if response.status_code not in (200, 201) and not exists:
+            raise httpx.HTTPError(f"workspace provisioning failed: {response.status_code}")
+
+    async def exists(self, workspace: str, request_id: str) -> bool:
+        """Whether MLflow has the workspace (never creates it); only a positive answer is cached."""
+        if workspace in self._known:
+            return True
+        response = await self._client.get(
+            f"{self._settings.upstream_url}/api/3.0/mlflow/workspaces/{quote(workspace, safe='')}",
+            headers=upstream_auth(self._settings, request_id),
+            timeout=httpx.Timeout(10.0),
+        )
+        if response.status_code == 404:
+            return False
+        if response.status_code != 200:
+            raise httpx.HTTPError(f"workspace lookup failed: {response.status_code}")
+        self._known.add(workspace)
+        return True
 
 
 def upstream_auth(settings: Settings, request_id: str) -> dict[str, str]:
@@ -429,7 +611,7 @@ class Gateway:
             follow_redirects=False,
         )
         self.introspector = Introspector(settings, self.auth_client, clock=clock)
-        self.provisioner = Provisioner(settings, self.auth_client)
+        self.provisioner = Provisioner(settings, self.auth_client, clock)
         self.limiter = ConcurrencyLimiter(settings.max_concurrent_per_principal)
         # One budget per credential class: expired cookies cannot lock out a valid API token, and a
         # flood of junk handoff codes cannot lock out sessions.
@@ -617,6 +799,7 @@ class Gateway:
             status_code=403,
         )
         page.headers["content-security-policy"] = UI_CSP
+        page.headers["x-content-type-options"] = "nosniff"
         page.headers["x-request-id"] = request_id
         page.headers["cache-control"] = "no-store"
         self._clear_cookie(page, self.settings.state_cookie_name)
@@ -726,16 +909,12 @@ class Gateway:
         return response
 
     def context_page(self, principal: Principal, request_id: str, status: int = 200) -> Response:
-        items = "".join(
-            f'<li><a href="/?context={quote(c.workspace)}">{html.escape(c.label)}</a></li>'
-            for c in principal.contexts
-        )
-        page = HTMLResponse(
-            "<!doctype html><title>Choose a context</title><h1>Choose a context</h1>"
-            f"<ul>{items}</ul>",
-            status_code=status,
-        )
+        return self._ui_page(render_context_page(principal.contexts), request_id, status)
+
+    def _ui_page(self, document: str, request_id: str, status: int) -> Response:
+        page = HTMLResponse(document, status_code=status)
         page.headers["content-security-policy"] = UI_CSP
+        page.headers["x-content-type-options"] = "nosniff"
         page.headers["x-request-id"] = request_id
         page.headers["cache-control"] = "no-store"
         return page
@@ -878,6 +1057,7 @@ class Gateway:
             return error(403, "FORBIDDEN", "Token lacks the mlflow:write scope", request_id)
 
         workspace = principal.workspace
+        provision = decision.access == "write"
         if principal.kind == "session":
             # CSRF: the gateway's own origin is the only one allowed to write.
             if (
@@ -903,6 +1083,16 @@ class Gateway:
                     403, "FORBIDDEN", "Your permissions do not allow writing here", request_id
                 )
             workspace = selected.workspace
+            provision = selected.can_write
+            if (
+                not provision
+                and _wants_html(request)
+                and not await self.provisioner.exists(workspace, request_id)
+            ):
+                outcome["reason"] = "workspace_empty"
+                return self._ui_page(
+                    render_empty_workspace_page(len(principal.contexts) > 1), request_id, 404
+                )
         if workspace is None:
             outcome["reason"] = "workspace_required"
             return error(
@@ -957,9 +1147,6 @@ class Gateway:
                     request_id,
                 )
 
-        if decision.access == "write":
-            # Only a write creates the workspace; reads never do.
-            await self.provisioner.ensure(workspace, request_id)
         lease = self.limiter.acquire(f"{principal.kind}:{principal.subject}")
         if lease is None:
             outcome["reason"] = "concurrency_limit"
@@ -970,7 +1157,9 @@ class Gateway:
                 request_id,
                 {"retry-after": "1"},
             )
-        return await self._forward(request, decision, workspace, request_id, body, limit, lease)
+        return await self._forward(
+            request, decision, workspace, request_id, body, limit, lease, provision
+        )
 
     def _workspace_json(
         self, principal: Principal, workspace: str, request_id: str, listing: bool
@@ -1020,10 +1209,11 @@ class Gateway:
         body: bytes | None,
         limit: int,
         lease: Lease,
+        provision: bool,
     ) -> Response:
         try:
             return await self._send_upstream(
-                request, decision, workspace, request_id, body, limit, lease
+                request, decision, workspace, request_id, body, limit, lease, provision
             )
         except BaseException:
             lease.release()
@@ -1038,6 +1228,7 @@ class Gateway:
         body: bytes | None,
         limit: int,
         lease: Lease,
+        provision: bool,
     ) -> Response:
         headers = {
             k: v for k, v in request.headers.items() if k.lower() in FORWARDED_REQUEST_HEADERS
@@ -1067,6 +1258,8 @@ class Gateway:
         upstream_request = self.client.build_request(
             request.method, url, headers=headers, content=content
         )
+        if provision:
+            await self.provisioner.ensure(workspace, request_id)
         upstream = await self.client.send(upstream_request, stream=True)
         if upstream.status_code == 401:
             await upstream.aclose()

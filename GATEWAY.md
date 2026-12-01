@@ -55,8 +55,13 @@ Decisiones que sí viven aquí porque son de despliegue:
   `no-new-privileges`, sistema de archivos de solo lectura (con `/tmp` en tmpfs), `pids_limit: 128` y
   `mem_limit: 256m`. Medición aproximada: ~28 MiB residentes tras 400 peticiones y un solo proceso; el
   peor caso (20 000 identidades en caché + 200 conexiones en streaming) queda muy por debajo del límite.
-- Los workspaces se crean solo con una **escritura** autorizada; una lectura en un workspace
-  inexistente responde 404 sin crearlo (una organización nueva ve 404 hasta su primera escritura).
+- El gateway responde por sí mismo los endpoints de listar y obtener workspaces, que nunca crean nada. El
+  workspace de un contexto se crea justo antes de reenviar la petición a MLflow, y solo si viene de una sesión con
+  permiso de escritura en ese contexto (abrir la UI incluido) o es una escritura autorizada de un token; las
+  sesiones de solo lectura y los tokens de lectura nunca lo crean. Un cuerpo sin `Content-Length` que excede el
+  límite a mitad de la transmisión puede haber creado el workspace del propio solicitante antes del 413. Una lectura de API en un workspace inexistente responde 404 de
+  MLflow; una navegación del navegador de una sesión de solo lectura recibe una página 404 breve en español
+  («este espacio aún no tiene contenido»). Detalle en [`gateway/GATEWAY.md`](gateway/GATEWAY.md).
 
 Códigos: 401 sin credencial válida; 403 endpoint no permitido, scope insuficiente, ruta de artefacto
 fuera del workspace o CSRF; 404 recurso de otro workspace por ID (MLflow); 409 contexto por elegir;

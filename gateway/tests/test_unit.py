@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import time
+from typing import Any
 
 import httpx
 import pytest
 from conftest import ORG_A, SERVICE_SECRET, WS_A, make_settings
 
+from invoiceops_mlflow_gateway.app import Provisioner
 from invoiceops_mlflow_gateway.config import ConfigError, Settings
 from invoiceops_mlflow_gateway.identity import Introspector, workspace_name
 from invoiceops_mlflow_gateway.policy import (
@@ -203,3 +206,137 @@ def test_http_origins_are_accepted_with_the_development_flag_and_normalized() ->
         GATEWAY_ALLOW_INSECURE_HTTP="1",
     )
     assert settings.public_origin == "http://localhost"
+
+
+def test_hung_upstream_gets_one_provisioning_attempt_per_window_and_no_lingering_locks() -> None:
+    calls: list[str] = []
+    now = [100.0]
+
+    async def hung(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        await asyncio.sleep(0.2)
+        now[0] += Provisioner.FAILURE_TTL + 1  # the attempt outlasts the whole window
+        raise httpx.ReadTimeout("hung", request=request)
+
+    settings = make_settings("http://m:5000", "http://a:3000")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(hung))
+    provisioner = Provisioner(settings, client, clock=lambda: now[0])
+
+    async def attempt() -> BaseException | None:
+        try:
+            await provisioner.ensure(WS_A, "req")
+        except httpx.HTTPError as exc:
+            return exc
+        return None
+
+    async def run() -> None:
+        started = asyncio.get_running_loop().time()
+        results = await asyncio.gather(*(attempt() for _ in range(8)))
+        assert all(isinstance(r, httpx.HTTPError) for r in results)
+        assert len(calls) == 1
+        assert asyncio.get_running_loop().time() - started < 1  # not 8 x the timeout
+        assert provisioner._locks == {}  # noqa: SLF001
+        assert await attempt() is not None and len(calls) == 1  # still inside the window
+        now[0] += Provisioner.FAILURE_TTL + 0.1
+        assert await attempt() is not None and len(calls) == 2  # window over: tried again
+        assert provisioner._locks == {} and WS_A not in provisioner._known  # noqa: SLF001
+
+    asyncio.run(run())
+
+
+def _provisioner(handler: Any, now: list[float] | None = None) -> Provisioner:
+    clock = (lambda: now[0]) if now else time.monotonic
+    settings = make_settings("http://m:5000", "http://a:3000")
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return Provisioner(settings, client, clock=clock)
+
+
+def test_waiters_get_the_same_kind_of_failure_as_the_attempt_that_failed() -> None:
+    async def run(respond: Any) -> BaseException:
+        provisioner = _provisioner(respond, [100.0])
+        with pytest.raises(httpx.HTTPError):
+            await provisioner.ensure(WS_A, "req")
+        with pytest.raises(httpx.HTTPError) as waiter:
+            await provisioner.ensure(WS_A, "req")
+        return waiter.value
+
+    def timeout(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectTimeout("slow", request=request)
+
+    assert isinstance(asyncio.run(run(timeout)), httpx.TimeoutException)
+    refused = asyncio.run(run(lambda request: httpx.Response(500)))
+    assert not isinstance(refused, httpx.TimeoutException)
+
+
+def test_a_cancelled_attempt_never_lets_two_creations_of_one_workspace_overlap() -> None:
+    active = peak = 0
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        nonlocal active, peak
+        active += 1
+        peak = max(peak, active)
+        try:
+            await asyncio.sleep(0.05)
+        finally:
+            active -= 1
+        return httpx.Response(201)
+
+    provisioner = _provisioner(slow)
+
+    async def run() -> None:
+        first = asyncio.create_task(provisioner.ensure(WS_A, "req"))
+        waiter = asyncio.create_task(provisioner.ensure(WS_A, "req"))
+        await asyncio.sleep(0.01)
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+        newcomer = asyncio.create_task(provisioner.ensure(WS_A, "req"))
+        await asyncio.gather(waiter, newcomer)
+
+    asyncio.run(run())
+    assert peak == 1
+    assert provisioner._locks == {} and provisioner._users == {}  # noqa: SLF001
+    assert WS_A in provisioner._known  # noqa: SLF001
+
+
+def test_workspace_lookup_caches_only_a_positive_answer() -> None:
+    answers = iter([404, 404, 200, 200])
+    calls: list[str] = []
+
+    def lookup(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(next(answers))
+
+    provisioner = _provisioner(lookup)
+
+    async def run() -> None:
+        assert await provisioner.exists(WS_A, "req") is False
+        assert await provisioner.exists(WS_A, "req") is False  # asked again: 404 is not cached
+        assert len(calls) == 2
+        assert await provisioner.exists(WS_A, "req") is True
+        assert await provisioner.exists(WS_A, "req") is True  # cached: no further upstream call
+        assert len(calls) == 3
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("failure", ["status", "timeout"])
+def test_workspace_lookup_failures_raise_and_are_not_cached(failure: str) -> None:
+    calls = 0
+
+    def lookup(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if failure == "timeout":
+            raise httpx.ReadTimeout("hung", request=request)
+        return httpx.Response(500)
+
+    provisioner = _provisioner(lookup)
+
+    async def run() -> None:
+        for expected in (1, 2):
+            with pytest.raises(httpx.HTTPError):
+                await provisioner.exists(WS_A, "req")
+            assert calls == expected
+        assert provisioner._known == set()  # noqa: SLF001
+
+    asyncio.run(run())

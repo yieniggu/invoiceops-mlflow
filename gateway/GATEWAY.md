@@ -78,7 +78,7 @@ Deploy the app first, then the gateway (the introspection contract gained `canWr
 ## Workspace mapping
 
 One workspace per context, derived only from validated UUIDs: `org-<org uuid>` and
-`grp-<group uuid>`. Workspaces are created on first authorized use. Session users with several
+`grp-<group uuid>`. Workspaces are created on first authorized use (see "Workspace creation"). Session users with several
 contexts pick one via `/_gateway/contexts` or `/?context=<workspace>`, stored in the HttpOnly
 `mlflow_ctx` cookie; the value must belong to the session. `?context=` is honoured only for
 same-site navigations (`Sec-Fetch-Site` same-origin/same-site/none, or, when absent, a Referer
@@ -126,8 +126,9 @@ write) by sending `X-InvoiceOps-Workspace: <org-/grp- name>`. Treat it as a high
   slow uploads or downloads can saturate the second one but never delays authentication.
 - **Per-principal concurrency.** A principal (token user, session user, service) may hold at most
   `GATEWAY_MAX_CONCURRENT_PER_PRINCIPAL` (default 16) in-flight upstream requests; more get `429` with
-  `Retry-After`. The slot is released when the response ends, when the client disconnects mid-stream
-  (the upstream response is closed too) or on any error.
+  `Retry-After`. The slot is released as soon as the upstream body has been fully read, when the client
+  disconnects mid-stream (the upstream response is closed too) or on any error; a client that sends its
+  requests one after another never gets `429` from its own previous request.
 - **Upload deadline.** A request body (artifact upload, model-version JSON) must finish within
   `GATEWAY_UPLOAD_DEADLINE_SECONDS` (default 3600, an absolute deadline, not an idle timeout): `408` after it.
 - **Format prefilters.** A bearer value that is not shaped like an API token (`iop_` + 20-128 base64url
@@ -150,10 +151,23 @@ write) by sending `X-InvoiceOps-Workspace: <org-/grp- name>`. Treat it as a high
 - **Introspection single-flight.** Concurrent requests with the same credential share one InvoiceOps call; if
   the request that made it is cancelled, the others retry instead of failing.
 
-## Workspaces are created by writes
+## Workspace creation
 
-The MLflow workspace of a context is created on the first authorized **write** (`POST`/`PUT`/`PATCH`/`DELETE`).
-A read in a context whose workspace does not exist answers `404` from MLflow and creates nothing.
+The gateway itself answers the workspaces list and get endpoints (they never create anything). The MLflow workspace of
+a context is created just before a request is forwarded to MLflow, and only when that request comes from a session
+with write permission in that context (opening the UI included) or is an authorized token **write**
+(`POST`/`PUT`/`PATCH`/`DELETE`). A request refused earlier (invalid body, declared size over the limit, concurrency
+limit) creates nothing, and neither do the context picker, the `?context=` redirect or an unselected multi-context
+session. A body sent without `Content-Length` is streamed to MLflow, so one that overflows the limit mid-stream gets
+`413` after the requester's own workspace may already have been created.
+A read-only session or token never creates it: an API read in a context whose workspace does not exist answers `404`
+from MLflow. A read-only **browser navigation** (`GET`, `Accept: text/html`) there gets a short Spanish `404` page
+instead (this space has no content yet, a person with write permission must register the first element, plus a link to
+choose another context when the session has several); the gateway asks MLflow whether the workspace exists and caches
+only a positive answer. Bearer and service tokens are unchanged.
+
+If MLflow cannot create the workspace the caller gets `502`/`504` with a generic message. The failure is remembered for
+a few seconds and requests queued for the same workspace share it instead of each waiting out its own timeout.
 
 ## Logging and audit
 

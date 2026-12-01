@@ -74,6 +74,27 @@ class SlowUpload:
         self.sock.close()
 
 
+def watch_limiter(gateway: Gateway) -> tuple[threading.Event, threading.Event]:
+    """Events set when a lease is taken and when the limiter becomes idle (no polling)."""
+    limiter = gateway.limiter
+    taken, idle = threading.Event(), threading.Event()
+    acquire, release = limiter.acquire, limiter.release
+
+    def watched_acquire(key: str) -> Any:
+        lease = acquire(key)
+        if lease is not None:
+            taken.set()
+        return lease
+
+    def watched_release(key: str) -> None:
+        release(key)
+        if limiter.inflight == 0:
+            idle.set()
+
+    limiter.acquire, limiter.release = watched_acquire, watched_release  # type: ignore[method-assign]
+    return taken, idle
+
+
 def wait_for(predicate: Callable[[], bool], timeout: float = 10) -> None:
     deadline = time.monotonic() + timeout
     while not predicate():
@@ -84,10 +105,14 @@ def wait_for(predicate: Callable[[], bool], timeout: float = 10) -> None:
 def upload_path(base: str, token: str, name: str) -> str:
     with httpx.Client(base_url=base, timeout=30) as c:
         h = bearer(token)
-        exp = c.post(f"{API}/experiments/create", json={"name": name}, headers=h).json()
-        run = c.post(
-            f"{API}/runs/create", json={"experiment_id": exp["experiment_id"]}, headers=h
-        ).json()["run"]
+
+        def post(path: str, body: dict[str, Any]) -> Any:
+            response = c.post(f"{API}/{path}", json=body, headers=h)
+            assert response.status_code == 200, response.text
+            return response.json()
+
+        exp = post("experiments/create", {"name": name})
+        run = post("runs/create", {"experiment_id": exp["experiment_id"]})["run"]
     return f"{ARTIFACTS}/" + run["info"]["artifact_uri"].removeprefix("mlflow-artifacts:/") + "/b"
 
 
@@ -105,9 +130,12 @@ def test_slow_uploads_of_one_principal_do_not_starve_another(
     )
     with running(settings) as (base, gateway):
         path = upload_path(base, slow, "fairness")
+        taken, idle = watch_limiter(gateway)
         stalled = SlowUpload(base, path, slow)
         try:
-            wait_for(lambda: gateway.limiter.inflight == 1)
+            assert taken.wait(10), "the stalled upload never took its slot"
+            assert gateway.limiter.inflight == 1
+            idle.clear()  # a request of upload_path may have finished before the stall began
             with httpx.Client(base_url=base, timeout=10) as c:
                 # The slow principal is capped at its own limit...
                 again = c.get("/api/3.0/mlflow/server-info", headers=bearer(slow))
@@ -118,9 +146,25 @@ def test_slow_uploads_of_one_principal_do_not_starve_another(
                 assert served.status_code == 200
         finally:
             stalled.close()
-        wait_for(lambda: gateway.limiter.inflight == 0)  # the dropped upload frees its slot
+        assert idle.wait(10), "the dropped upload did not free its slot"
         with httpx.Client(base_url=base, timeout=10) as c:
             assert c.get("/api/3.0/mlflow/server-info", headers=bearer(slow)).status_code == 200
+
+
+def test_sequential_client_with_a_limit_of_one_never_gets_429(
+    mlflow_server: str, invoiceops: FakeInvoiceOps
+) -> None:
+    token = new_token(invoiceops, "sequential")
+    settings = make_settings(
+        mlflow_server,
+        invoiceops.url,  # type: ignore[attr-defined]
+        GATEWAY_MAX_CONCURRENT_PER_PRINCIPAL="1",
+    )
+    with running(settings) as (base, gateway), httpx.Client(base_url=base, timeout=10) as c:
+        for _ in range(100):
+            response = c.get("/api/3.0/mlflow/server-info", headers=bearer(token))
+            assert response.status_code == 200
+        wait_for(lambda: gateway.limiter.inflight == 0)
 
 
 def test_exhausted_upstream_pool_does_not_stall_authentication(
@@ -134,9 +178,10 @@ def test_exhausted_upstream_pool_does_not_stall_authentication(
     )
     with running(settings, client=tiny_pool) as (base, gateway):
         path = upload_path(base, slow, "pool")
+        taken, _ = watch_limiter(gateway)
         stalled = SlowUpload(base, path, slow)
         try:
-            wait_for(lambda: gateway.limiter.inflight == 1)
+            assert taken.wait(10), "the stalled upload never took its slot"
             started = time.monotonic()
             with httpx.Client(base_url=base, timeout=15) as c:
                 response = c.get("/api/3.0/mlflow/server-info", headers=bearer(victim))
