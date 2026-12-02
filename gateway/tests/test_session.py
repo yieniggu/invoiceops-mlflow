@@ -278,16 +278,24 @@ def test_read_only_session_does_not_create_a_missing_workspace(
     assert workspace not in _workspace_names(mlflow_server)
 
 
-def test_bearer_read_still_does_not_create_a_missing_workspace(
+def test_bearer_read_creates_a_missing_workspace_only_with_the_write_scope(
     make_gateway: Any, invoiceops: FakeInvoiceOps, mlflow_server: str
 ) -> None:
-    group = "ffffffff-ffff-4fff-8fff-ffffffffffff"
-    token = "iop_entry_bearer_" + "b" * 30
-    invoiceops.add_token(token, ORG_A, ["mlflow:read", "mlflow:write"], group=group)
+    # A new group's first connection check is a read: a write token must not get MLflow's 404.
+    ro_group = "ffffffff-ffff-4fff-8fff-ffffffffffff"
+    rw_group = "fefefefe-fefe-4efe-8efe-fefefefefefe"
+    ro_token = "iop_entry_bearer_ro_" + "b" * 30
+    rw_token = "iop_entry_bearer_rw_" + "c" * 30
+    invoiceops.add_token(ro_token, ORG_A, ["mlflow:read"], group=ro_group)
+    invoiceops.add_token(rw_token, ORG_A, ["mlflow:read", "mlflow:write"], group=rw_group)
     with make_gateway() as base, httpx.Client(base_url=base, timeout=30) as c:
-        read = c.post(f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(token))
-        assert read.status_code == 404
-    assert f"grp-{group}" not in _workspace_names(mlflow_server)
+        ro = c.post(f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(ro_token))
+        assert ro.status_code == 404
+        rw = c.post(f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(rw_token))
+        assert rw.status_code == 200
+    names = _workspace_names(mlflow_server)
+    assert f"grp-{ro_group}" not in names
+    assert f"grp-{rw_group}" in names
 
 
 def test_context_page_groups_contexts_by_organization_escaped_and_in_order() -> None:

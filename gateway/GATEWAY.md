@@ -155,18 +155,20 @@ write) by sending `X-InvoiceOps-Workspace: <org-/grp- name>`. Treat it as a high
 
 The gateway itself answers the workspaces list and get endpoints (they never create anything). The MLflow workspace of
 a context is created just before a request is forwarded to MLflow, and only when that request comes from a session
-with write permission in that context (opening the UI included) or is an authorized token **write**
-(`POST`/`PUT`/`PATCH`/`DELETE`). A request refused earlier (invalid body, declared size over the limit, concurrency
-limit) creates nothing, and neither do the context picker, the `?context=` redirect or an unselected multi-context
-session. A body sent without `Content-Length` is streamed to MLflow, so one that overflows the limit mid-stream gets
-`413` after the requester's own workspace may already have been created.
-A read-only session or token never creates it: an API read in a context whose workspace does not exist answers `404`
-from MLflow. A read-only **browser navigation** (`GET`, `Accept: text/html`) there gets a short Spanish `404` page
-instead (this space has no content yet, a person with write permission must register the first element, plus a link to
-choose another context when the session has several); the gateway asks MLflow whether the workspace exists and caches
-only a positive answer. Bearer and service tokens are unchanged.
+with write permission in that context (opening the UI included) or from a token with `mlflow:write` (any authorized
+request, reads included, so a new group's first connection check finds an empty workspace instead of a `404`). A
+request refused earlier (invalid body, declared size over the limit, concurrency limit) creates nothing, and neither
+do the context picker, the `?context=` redirect or an unselected multi-context session. A body sent without
+`Content-Length` is streamed to MLflow, so one that overflows the limit mid-stream gets `413` after the requester's own
+workspace may already have been created.
+A read-only session or token never creates it, and neither does the service token: an API read in a context whose
+workspace does not exist answers `404` from MLflow. A read-only **browser navigation** (`GET`, `Accept: text/html`)
+there gets a short Spanish `404` page instead (this space has no content yet, a person with write permission must
+register the first element, plus a link to choose another context when the session has several); the gateway asks
+MLflow whether the workspace exists and caches only a positive answer.
 
-If MLflow cannot create the workspace the caller gets `502`/`504` with a generic message. The failure is remembered for
+If MLflow cannot create the workspace the caller gets `502`/`504` with a generic message (a `401` from MLflow gets the
+same `502` "rejected the gateway identity" as any forwarded request). The failure is remembered for
 a few seconds and requests queued for the same workspace share it instead of each waiting out its own timeout.
 
 ## Logging and audit

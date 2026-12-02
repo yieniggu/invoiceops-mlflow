@@ -426,14 +426,17 @@ def test_a_cancelled_follower_is_not_swallowed(mlflow_server: str) -> None:
     asyncio.run(scenario())
 
 
-# ---- reads never create a workspace --------------------------------------------
+# ---- only a write token's reads create a workspace -----------------------------
+# A new group's first connection check is a read; for a write token it must find an empty
+# workspace instead of MLflow's 404, so a token with mlflow:write provisions on any request.
 
 
-def test_reads_on_a_missing_workspace_404_without_creating_it(
+def test_reads_on_a_missing_workspace_create_it_only_for_a_write_token(
     mlflow_server: str, invoiceops: FakeInvoiceOps
 ) -> None:
     org = "44444444-4444-4444-8444-444444444444"
-    token = new_token(invoiceops, "fresh", org)
+    read_only = new_token(invoiceops, "ro01", org, scopes=["mlflow:read"])
+    writer = new_token(invoiceops, "wr01", org)
     workspace = f"org-{org}"
     settings = make_settings(mlflow_server, invoiceops.url)  # type: ignore[attr-defined]
 
@@ -447,13 +450,17 @@ def test_reads_on_a_missing_workspace_404_without_creating_it(
 
     assert workspace not in workspaces()
     with running(settings) as (base, _), httpx.Client(base_url=base, timeout=30) as c:
-        read = c.post(f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(token))
+        read = c.post(
+            f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(read_only)
+        )
         assert read.status_code == 404
-        assert workspace not in workspaces()  # the read did not provision anything
-        write = c.post(f"{API}/experiments/create", json={"name": "first"}, headers=bearer(token))
+        assert workspace not in workspaces()  # a read-only token's read provisions nothing
+        first = c.post(f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(writer))
+        assert first.status_code == 200
+        assert workspace in workspaces()  # a write token's read created it
+        write = c.post(f"{API}/experiments/create", json={"name": "first"}, headers=bearer(writer))
         assert write.status_code == 200
-        assert workspace in workspaces()
-        again = c.post(f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(token))
+        again = c.post(f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(writer))
         assert again.status_code == 200
 
 

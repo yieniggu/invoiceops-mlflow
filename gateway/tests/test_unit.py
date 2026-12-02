@@ -10,7 +10,7 @@ import httpx
 import pytest
 from conftest import ORG_A, SERVICE_SECRET, WS_A, make_settings
 
-from invoiceops_mlflow_gateway.app import Provisioner
+from invoiceops_mlflow_gateway.app import Provisioner, UpstreamIdentityRejected
 from invoiceops_mlflow_gateway.config import ConfigError, Settings
 from invoiceops_mlflow_gateway.identity import Introspector, workspace_name
 from invoiceops_mlflow_gateway.policy import (
@@ -266,6 +266,29 @@ def test_waiters_get_the_same_kind_of_failure_as_the_attempt_that_failed() -> No
     assert isinstance(asyncio.run(run(timeout)), httpx.TimeoutException)
     refused = asyncio.run(run(lambda request: httpx.Response(500)))
     assert not isinstance(refused, httpx.TimeoutException)
+
+
+def test_a_cached_failure_re_raises_the_original_exception_class() -> None:
+    def refuse(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("refused", request=request)
+
+    async def run() -> None:
+        provisioner = _provisioner(refuse, [100.0])
+        for _ in range(2):  # the second call is served from the failure cache
+            with pytest.raises(httpx.ConnectError):
+                await provisioner.ensure(WS_A, "req")
+
+    asyncio.run(run())
+
+
+def test_a_401_while_provisioning_is_the_gateway_identity_being_rejected() -> None:
+    async def run() -> None:
+        provisioner = _provisioner(lambda request: httpx.Response(401))
+        with pytest.raises(UpstreamIdentityRejected):
+            await provisioner.ensure(WS_A, "req")
+        assert WS_A not in provisioner._known  # noqa: SLF001
+
+    asyncio.run(run())
 
 
 def test_a_cancelled_attempt_never_lets_two_creations_of_one_workspace_overlap() -> None:

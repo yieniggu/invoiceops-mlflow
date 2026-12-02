@@ -100,7 +100,7 @@ def test_valid_token_reads_only_its_workspace(
         mine_names = {e["name"] for e in mine.json()["experiments"]}
         assert "exp-a" in mine_names
         assert "exp-b" not in mine_names
-        # A workspace exists once its context wrote something (reads never create it).
+        # Each context gets its own workspace; experiments never cross between them.
         c.post(
             f"{API}/experiments/create", json={"name": "exp-b"}, headers=bearer(tokens["b_write"])
         )
@@ -469,6 +469,10 @@ def test_gateway_provisions_workspaces_idempotently(
     fresh_workspace = f"grp-{fresh_group}"
     fresh_token = "iop_provision_" + "p" * 30
     invoiceops.add_token(fresh_token, ORG_A, ["mlflow:read", "mlflow:write"], group=fresh_group)
+    reader_group = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    reader_workspace = f"grp-{reader_group}"
+    reader_token = "iop_provision_reader_" + "r" * 30
+    invoiceops.add_token(reader_token, ORG_A, ["mlflow:read"], group=reader_group)
     assert fresh_workspace not in names()
     # A fresh gateway process (empty provisioning cache) meets existing workspaces: 409 is fine.
     with make_gateway() as base, client(base) as c:
@@ -484,12 +488,20 @@ def test_gateway_provisions_workspaces_idempotently(
             ).status_code
             == 200
         )
-        # A read never provisions; the first authorized write does, once.
+        # A read-only token never provisions: its reads get MLflow's 404.
+        reader = c.post(
+            f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(reader_token)
+        )
+        assert reader.status_code == 404
+        assert reader_workspace not in names()
+        # A token with mlflow:write provisions on its first request, even a read (connection
+        # check of a new group), and later writes reuse the workspace.
         read = c.post(
             f"{API}/experiments/search", json={"max_results": 5}, headers=bearer(fresh_token)
         )
-        assert read.status_code == 404
-        assert fresh_workspace not in names()
+        assert read.status_code == 200, read.text
+        assert read.json().get("experiments", []) == []
+        assert fresh_workspace in names()
         created = c.post(
             f"{API}/experiments/create", json={"name": "provisioned"}, headers=bearer(fresh_token)
         )

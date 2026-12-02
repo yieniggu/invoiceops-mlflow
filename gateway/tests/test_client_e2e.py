@@ -47,10 +47,8 @@ def test_log_model_and_register_model_with_only_uri_and_token(
     # A token of another organization cannot see any of it.
     monkeypatch.setenv("MLFLOW_TRACKING_TOKEN", tokens["a_write"])
     other = mlflow.MlflowClient()
-    try:
-        visible = [e.name for e in other.search_experiments()]
-    except mlflow.exceptions.MlflowException:
-        visible = []  # reads never provision: an untouched workspace answers 404
+    # A write token's read provisions its own empty workspace, so this answers 200, not 404.
+    visible = [e.name for e in other.search_experiments()]
     assert "e2e-client" not in visible
     with pytest.raises(mlflow.exceptions.MlflowException):
         other.get_run(run.info.run_id)

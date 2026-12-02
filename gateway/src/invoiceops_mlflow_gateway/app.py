@@ -427,6 +427,10 @@ def is_healthcheck(request: Request) -> bool:
     return request.scope["path"] == HEALTHZ_PATH and request.method.upper() in SAFE_METHODS
 
 
+class UpstreamIdentityRejected(Exception):
+    """MLflow answered 401 to the gateway's own credentials (never the caller's fault)."""
+
+
 class Provisioner:
     """Creates the MLflow workspace of a context on first authorized use (idempotent).
 
@@ -471,12 +475,7 @@ class Provisioner:
                         for name, (at, kind) in self._failed.items()
                         if now - at < self.FAILURE_TTL
                     }
-                    self._failed[workspace] = (
-                        now,
-                        httpx.TimeoutException
-                        if isinstance(exc, httpx.TimeoutException)
-                        else httpx.HTTPError,
-                    )
+                    self._failed[workspace] = (now, type(exc))
                     raise
                 self._known.add(workspace)
         finally:
@@ -495,6 +494,8 @@ class Provisioner:
         # 201 created; MLflow answers "already exists" with RESOURCE_ALREADY_EXISTS
         # (HTTP 400/409), which an earlier or concurrent provisioning explains.
         exists = response.status_code in (400, 409) and "RESOURCE_ALREADY_EXISTS" in response.text
+        if response.status_code == 401:
+            raise UpstreamIdentityRejected
         if response.status_code not in (200, 201) and not exists:
             raise httpx.HTTPError(f"workspace provisioning failed: {response.status_code}")
 
@@ -1057,7 +1058,10 @@ class Gateway:
             return error(403, "FORBIDDEN", "Token lacks the mlflow:write scope", request_id)
 
         workspace = principal.workspace
-        provision = decision.access == "write"
+        # Like a session with write permission, a token with mlflow:write creates its workspace on
+        # any authorized request, so a new group's first read (a connection check) does not 404.
+        token_writer = principal.kind == "token" and principal.can_write
+        provision = decision.access == "write" or token_writer
         if principal.kind == "session":
             # CSRF: the gateway's own origin is the only one allowed to write.
             if (
@@ -1259,13 +1263,16 @@ class Gateway:
             request.method, url, headers=headers, content=content
         )
         if provision:
-            await self.provisioner.ensure(workspace, request_id)
+            try:
+                await self.provisioner.ensure(workspace, request_id)
+            except UpstreamIdentityRejected:
+                lease.release()
+                return self._identity_rejected(request_id)
         upstream = await self.client.send(upstream_request, stream=True)
         if upstream.status_code == 401:
             await upstream.aclose()
             lease.release()
-            logger.error(json.dumps({"event": "upstream_auth_failed", "request_id": request_id}))
-            return error(502, "BAD_GATEWAY", "MLflow rejected the gateway identity", request_id)
+            return self._identity_rejected(request_id)
         out_headers = {
             k: v for k, v in upstream.headers.items() if k.lower() not in DROPPED_RESPONSE_HEADERS
         }
@@ -1282,6 +1289,11 @@ class Gateway:
             else out_headers.get("cache-control", "no-cache")
         )
         return ProxyResponse(upstream, lease, status_code=upstream.status_code, headers=out_headers)
+
+    @staticmethod
+    def _identity_rejected(request_id: str) -> Response:
+        logger.error(json.dumps({"event": "upstream_auth_failed", "request_id": request_id}))
+        return error(502, "BAD_GATEWAY", "MLflow rejected the gateway identity", request_id)
 
     async def close(self) -> None:
         await self.client.aclose()
