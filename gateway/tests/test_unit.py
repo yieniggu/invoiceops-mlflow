@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 
@@ -18,6 +19,7 @@ from invoiceops_mlflow_gateway.policy import (
     classify,
     is_safe_path,
     model_version_source_allowed,
+    without_direct_transfers,
 )
 
 
@@ -363,3 +365,21 @@ def test_workspace_lookup_failures_raise_and_are_not_cached(failure: str) -> Non
         assert provisioner._known == set()  # noqa: SLF001
 
     asyncio.run(run())
+
+
+def test_server_info_never_advertises_direct_artifact_transfers() -> None:
+    upstream = json.dumps(
+        {
+            "store_type": "SqlStore",
+            "workspaces_enabled": True,
+            "multipart_uploads_enabled": True,
+            "multipart_downloads_enabled": True,
+        }
+    ).encode()
+    info = json.loads(without_direct_transfers(upstream))
+    assert info["multipart_uploads_enabled"] is False
+    assert info["multipart_downloads_enabled"] is False
+    assert info["store_type"] == "SqlStore" and info["workspaces_enabled"] is True
+    assert json.loads(without_direct_transfers(b"{}"))["multipart_downloads_enabled"] is False
+    assert without_direct_transfers(b"not json") == b"not json"
+    assert without_direct_transfers(b"[1]") == b"[1]"

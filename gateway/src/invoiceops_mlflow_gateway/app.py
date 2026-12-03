@@ -53,6 +53,7 @@ from .policy import (
     is_safe_path,
     model_version_source_allowed,
     query_artifact_path_allowed,
+    without_direct_transfers,
 )
 
 logger = logging.getLogger("mlflow_gateway")
@@ -1288,6 +1289,15 @@ class Gateway:
             if decision.kind != "static"
             else out_headers.get("cache-control", "no-cache")
         )
+        if decision.kind == "server_info" and upstream.status_code == 200:
+            try:
+                raw = await upstream.aread()
+            finally:
+                await upstream.aclose()
+                lease.release()
+            for name in ("content-length", "content-encoding"):  # aread() already decoded it
+                out_headers.pop(name, None)
+            return Response(without_direct_transfers(raw), status_code=200, headers=out_headers)
         return ProxyResponse(upstream, lease, status_code=upstream.status_code, headers=out_headers)
 
     @staticmethod

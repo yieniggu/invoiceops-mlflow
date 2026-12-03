@@ -91,6 +91,9 @@ registry, logged models, artifacts, GraphQL and static UI files. Denied: users/p
 workspace mutation, AI gateway, webhooks, scorers, datasets, jobs, presigned/multipart artifact
 URLs. Paths with `..`, `.`, `//`, backslashes or control characters are rejected. Artifact paths
 must live under `workspaces/<own workspace>/`. `workspaces` list/get is answered by the gateway.
+`server-info` is forwarded with `multipart_uploads_enabled` and `multipart_downloads_enabled`
+forced to `false`: MLflow 3.16 clients trust those flags, request presigned URLs (denied here)
+and do not fall back, so the gateway must not advertise them.
 The inspected query parameters `path` and `context` must not repeat (400): MLflow and the
 gateway would otherwise pick different values.
 

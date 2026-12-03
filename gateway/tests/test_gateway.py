@@ -113,6 +113,9 @@ def test_valid_token_reads_only_its_workspace(
         assert "exp-a" not in other.text
         info = c.get("/api/3.0/mlflow/server-info", headers=bearer(tokens["a_read"]))
         assert info.status_code == 200
+        assert info.json()["multipart_downloads_enabled"] is False
+        assert info.json()["multipart_uploads_enabled"] is False
+        assert "store_type" in info.json()
 
 
 def test_read_token_cannot_write(

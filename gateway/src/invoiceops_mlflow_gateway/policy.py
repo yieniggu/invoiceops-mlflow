@@ -8,6 +8,7 @@ object-store address). Verified against ``mlflow.server.handlers.get_endpoints()
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Literal
@@ -21,6 +22,7 @@ Kind = Literal[
     "model_version_create",
     "graphql",
     "static",
+    "server_info",
 ]
 
 READ_METHODS = frozenset({"GET", "HEAD"})
@@ -124,7 +126,7 @@ _REL_RULES: list[Rule] = [
     *_rules("write", "PATCH", [f"logged-models/{_ID}", f"logged-models/{_ID}/tags"]),
     *_rules("write", "DELETE", [f"logged-models/{_ID}", f"logged-models/{_ID}/tags/[^/]{{1,250}}"]),
     # Server capabilities used by the client and the UI.
-    *_rules("read", "GET", ["server-info"]),
+    *_rules("read", "GET", ["server-info"], "server_info"),
     # Answered by the gateway itself, never forwarded: a caller only ever sees its workspace.
     *_rules("read", "GET", ["workspaces"], "workspace_list"),
     *_rules("read", "GET", ["workspaces/[a-z0-9-]{1,63}"], "workspace_get"),
@@ -225,3 +227,22 @@ def model_version_source_allowed(source: object, workspace: str) -> bool:
             return False
         return artifact_path_allowed(source[len("mlflow-artifacts:/") :].rstrip("/"), workspace)
     return False
+
+
+# Capabilities MLflow advertises in /server-info that this gateway never serves: presigned and
+# multipart artifact URLs would bypass the per-workspace artifact check, so they stay denied.
+# MLflow >= 3.16 clients trust these flags and do not fall back on 403, so they must read false.
+DIRECT_TRANSFER_CAPABILITIES = ("multipart_uploads_enabled", "multipart_downloads_enabled")
+
+
+def without_direct_transfers(raw: bytes) -> bytes:
+    """MLflow's /server-info body with the direct-transfer capabilities turned off."""
+    try:
+        info = json.loads(raw)
+    except ValueError:
+        return raw
+    if not isinstance(info, dict):
+        return raw
+    for capability in DIRECT_TRANSFER_CAPABILITIES:
+        info[capability] = False
+    return json.dumps(info).encode()
